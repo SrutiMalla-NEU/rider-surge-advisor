@@ -6,6 +6,7 @@ import pandas as pd
 
 WEATHER_FILE = "data/raw/nyc/weather/weather_nyc_hourly.parquet"
 ALERTS_FILE = "data/raw/nyc/mta/service_alerts.parquet"
+ZONE_LINES_FILE = "data/processed/zones/zone_lines.parquet"
 YEARS = [2024, 2025, 2026]
 US_HOLIDAYS = holidays.US(state="NY", years=YEARS)
 SPLIT_DATE = "2026-04-01"   # training before this date, testing from this date on
@@ -13,6 +14,9 @@ SPLIT_DATE = "2026-04-01"   # training before this date, testing from this date 
 MAJOR_LABELS = {"suspended", "part-suspended", "severe-delays"}
 MAJOR_MINUTES = 60
 ALERTS_END = "2026-08-12"   # the MTA alert data stops here; later snapshots get "unknown"
+
+# Alerts and the station list name some lines differently; translate alert names to match
+LINE_ALIASES = {"6X": "6", "7X": "7", "FX": "F", "GS": "S", "FS": "S", "H": "S", "SI": "SIR"}
 
 
 def add_time_features(w):
@@ -59,34 +63,33 @@ def add_holiday_features(w):
 
 def add_usual_price(w, split_date=SPLIT_DATE):
     """Add the usual price for each zone and time slot, learned from training months only,
-    and how much the price usually changes over the next 30 minutes."""
+    and how much the price usually changes over the next 30 and 60 minutes."""
     w = w.assign(slot=w["hour"] * 4 + w["minute"] // 15)   # 0 to 95: which 15-minute slot of the day
     train = w[w["window_start"] < split_date]
     keys = ["PULocationID", "is_weekend", "slot"]
 
     usual = (train.groupby(keys)["fare_per_mile"].median()
              .rename("usual_fare_per_mile").reset_index())
+    w = w.merge(usual, on=keys, how="left")
 
-    # The usual price two slots (30 minutes) later, lined up with the current slot
-    later = usual.rename(columns={"usual_fare_per_mile": "usual_fare_30min_later"})
-    later["slot"] = (later["slot"] - 2) % 96
+    for minutes in (30, 60):
+        later = usual.rename(columns={"usual_fare_per_mile": f"usual_fare_{minutes}min_later"})
+        later["slot"] = (later["slot"] - minutes // 15) % 96
+        w = w.merge(later, on=keys, how="left")
+        w[f"usual_change_{minutes}min"] = (w[f"usual_fare_{minutes}min_later"]
+                                           / w["usual_fare_per_mile"] - 1).fillna(0)
 
-    w = w.merge(usual, on=keys, how="left").merge(later, on=keys, how="left")
-    w["usual_change_30min"] = w["usual_fare_30min_later"] / w["usual_fare_per_mile"] - 1
-
-    # FIX: fill gaps. Missing usual price -> the zone's overall usual price (training months).
-    # Missing usual change -> 0, meaning "no usual change expected".
     zone_usual = train.groupby("PULocationID")["fare_per_mile"].median()
+    w["usual_fare_per_mile"] = w["usual_fare_per_mile"].fillna(w["PULocationID"].map(zone_usual))
     w["usual_fare_per_mile"] = w["usual_fare_per_mile"].fillna(train["fare_per_mile"].median())
-    w["usual_change_30min"] = w["usual_change_30min"].fillna(0)
     return w
 
 
-def major_subway_counts(alerts_file=ALERTS_FILE):
-    """For every 15-minute slot, count the major subway disruptions active at that moment.
+def major_incidents(alerts_file=ALERTS_FILE):
+    """One row per major subway problem: when it counted as major, and which lines it hit.
 
-    A problem counts as major from the first alert with a serious label, or once it has
-    actually lasted 60 minutes, so no snapshot uses information from the future.
+    A problem counts as major from its first serious label, or once it has actually
+    lasted 60 minutes, so no snapshot uses information from the future.
     """
     a = pd.read_parquet(alerts_file)
     a = a[a["agency"] == "NYCT Subway"].copy()
@@ -98,31 +101,63 @@ def major_subway_counts(alerts_file=ALERTS_FILE):
     long_enough = (incidents["end"] - incidents["start"]) >= pd.Timedelta(minutes=MAJOR_MINUTES)
     reached_60 = (incidents["start"] + pd.Timedelta(minutes=MAJOR_MINUTES)).where(long_enough)
 
-    # The moment each problem becomes "major": whichever comes first
     incidents["major_from"] = pd.concat(
         [first_serious.reindex(incidents.index), reached_60], axis=1).min(axis=1)
     incidents = incidents.dropna(subset=["major_from"])
 
-    # When it stops counting: its last alert, or 60 minutes after it became major if
-    # there were no later alerts
     one_hour_later = incidents["major_from"] + pd.Timedelta(minutes=MAJOR_MINUTES)
     incidents["major_until"] = incidents["end"].where(incidents["end"] > incidents["major_from"],
                                                       one_hour_later)
 
-    slots = [pd.date_range(f.ceil("15min"), u.floor("15min"), freq="15min")
-             for f, u in zip(incidents["major_from"], incidents["major_until"])]
-    return pd.Series(slots).explode().value_counts()
+    # Every line mentioned in any alert about this problem, translated to station-list names
+    lines = (a.groupby("event_id")["affected"]
+             .apply(lambda s: sorted({LINE_ALIASES.get(l.strip(), l.strip())
+                                      for text in s.dropna() for l in text.split("|") if l.strip()})))
+    incidents["lines"] = lines.reindex(incidents.index)
+    incidents["slots"] = [pd.date_range(f.ceil("15min"), u.floor("15min"), freq="15min")
+                          for f, u in zip(incidents["major_from"], incidents["major_until"])]
+    return incidents
+
+
+def major_subway_counts(alerts_file=ALERTS_FILE):
+    """Citywide: for every 15-minute slot, how many major subway problems were active."""
+    return major_incidents(alerts_file)["slots"].explode().value_counts()
 
 
 def add_subway_features(w):
     """Add how many major subway disruptions are active at each snapshot's start (citywide).
 
-    FIX: after the alert data ends, the count is unknown. Instead of leaving it empty,
-    `subway_known` says whether we have data (1) or not (0), and the count is filled with 0.
+    After the alert data ends, the count is unknown: `subway_known` says whether we have
+    data (1) or not (0), and the count is filled with 0.
     """
     counts = major_subway_counts()
     w = w.copy()
     w["subway_known"] = (w["window_start"] < ALERTS_END).astype(int)
     w["major_subway_disruptions"] = w["window_start"].map(counts).fillna(0)
     w.loc[w["subway_known"] == 0, "major_subway_disruptions"] = 0
+    return w
+
+
+def zone_subway_counts(zone_lines_file=ZONE_LINES_FILE):
+    """Per zone: for every 15-minute slot, how many major problems hit a line stopping there."""
+    inc = major_incidents().reset_index()[["event_id", "slots", "lines"]]
+    inc = inc.explode("slots").explode("lines").dropna()
+    inc = inc.rename(columns={"slots": "window_start", "lines": "line"})
+    inc["window_start"] = pd.to_datetime(inc["window_start"])
+    zone_lines = pd.read_parquet(zone_lines_file)
+    hits = (inc.merge(zone_lines, on="line")[["LocationID", "window_start", "event_id"]]
+            .drop_duplicates())   # one problem counts once per zone, even if it hits two lines there
+    return (hits.groupby(["LocationID", "window_start"]).size()
+            .rename("zone_major_subway_disruptions").reset_index()
+            .rename(columns={"LocationID": "PULocationID"}))
+
+
+def add_zone_subway_features(w):
+    """Add per-zone subway clues. Needs `subway_known` (run add_subway_features first)."""
+    counts = zone_subway_counts()
+    w = w.merge(counts, on=["PULocationID", "window_start"], how="left")
+    w["zone_major_subway_disruptions"] = w["zone_major_subway_disruptions"].fillna(0)
+    w.loc[w["subway_known"] == 0, "zone_major_subway_disruptions"] = 0
+    zones_with_subway = pd.read_parquet(ZONE_LINES_FILE)["LocationID"].unique()
+    w["zone_has_subway"] = w["PULocationID"].isin(zones_with_subway).astype(int)
     return w
