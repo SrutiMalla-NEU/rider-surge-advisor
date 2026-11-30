@@ -14,6 +14,7 @@ SPLIT_DATE = "2026-04-01"   # training before this date, testing from this date 
 MAJOR_LABELS = {"suspended", "part-suspended", "severe-delays"}
 MAJOR_MINUTES = 60
 ALERTS_END = "2026-08-12"   # the MTA alert data stops here; later snapshots get "unknown"
+USUAL_KEYS = ["PULocationID", "is_weekend", "slot"]
 
 # Alerts and the station list name some lines differently; translate alert names to match
 LINE_ALIASES = {"6X": "6", "7X": "7", "FX": "F", "GS": "S", "FS": "S", "H": "S", "SI": "SIR"}
@@ -25,8 +26,8 @@ def add_time_features(w):
     return w.assign(
         hour=t.dt.hour,
         minute=t.dt.minute,
-        day_of_week=t.dt.dayofweek,               # Monday = 0 ... Sunday = 6
-        is_weekend=(t.dt.dayofweek >= 5).astype(int),
+        day_of_week=t.dt.day_of_week,              # Monday = 0 ... Sunday = 6
+        is_weekend=(t.dt.day_of_week >= 5).astype(int),
     )
 
 
@@ -61,36 +62,42 @@ def add_holiday_features(w):
     )
 
 
-def add_usual_price(w, split_date=SPLIT_DATE):
-    """Add the usual price for each zone and time slot, learned from training months only,
-    and how much the price usually changes over the next 30 and 60 minutes."""
-    w = w.assign(slot=w["hour"] * 4 + w["minute"] // 15)   # 0 to 95: which 15-minute slot of the day
-    train = w[w["window_start"] < split_date]
-    keys = ["PULocationID", "is_weekend", "slot"]
-
-    usual = (train.groupby(keys)["fare_per_mile"].median()
+def make_usual_lookup(train):
+    """From the given (training) snapshots: the usual price per zone, weekday/weekend and
+    15-minute slot, and how much it usually changes over the next 30 and 60 minutes.
+    The app loads this same table to fill in these clues live."""
+    train = train.assign(slot=train["hour"] * 4 + train["minute"] // 15)
+    usual = (train.groupby(USUAL_KEYS)["fare_per_mile"].median()
              .rename("usual_fare_per_mile").reset_index())
-    w = w.merge(usual, on=keys, how="left")
-
     for minutes in (30, 60):
-        later = usual.rename(columns={"usual_fare_per_mile": f"usual_fare_{minutes}min_later"})
+        later = usual[USUAL_KEYS + ["usual_fare_per_mile"]].rename(
+            columns={"usual_fare_per_mile": f"usual_fare_{minutes}min_later"})
         later["slot"] = (later["slot"] - minutes // 15) % 96
-        w = w.merge(later, on=keys, how="left")
-        w[f"usual_change_{minutes}min"] = (w[f"usual_fare_{minutes}min_later"]
-                                           / w["usual_fare_per_mile"] - 1).fillna(0)
+        usual = usual.merge(later, on=USUAL_KEYS, how="left")
+        usual[f"usual_change_{minutes}min"] = (usual[f"usual_fare_{minutes}min_later"]
+                                               / usual["usual_fare_per_mile"] - 1).fillna(0)
+    return usual[USUAL_KEYS + ["usual_fare_per_mile", "usual_change_30min", "usual_change_60min"]]
 
-    zone_usual = train.groupby("PULocationID")["fare_per_mile"].median()
-    w["usual_fare_per_mile"] = w["usual_fare_per_mile"].fillna(w["PULocationID"].map(zone_usual))
-    w["usual_fare_per_mile"] = w["usual_fare_per_mile"].fillna(train["fare_per_mile"].median())
+
+def apply_usual_lookup(w, lookup, zone_usual, city_usual):
+    """Attach usual-price clues to snapshots; fill gaps with the zone's, then the city's, usual price."""
+    w = w.assign(slot=w["hour"] * 4 + w["minute"] // 15).merge(lookup, on=USUAL_KEYS, how="left")
+    w[["usual_change_30min", "usual_change_60min"]] = w[["usual_change_30min", "usual_change_60min"]].fillna(0)
+    w["usual_fare_per_mile"] = (w["usual_fare_per_mile"]
+                                .fillna(w["PULocationID"].map(zone_usual)).fillna(city_usual))
     return w
 
 
-def major_incidents(alerts_file=ALERTS_FILE):
-    """One row per major subway problem: when it counted as major, and which lines it hit.
+def add_usual_price(w, split_date=SPLIT_DATE):
+    """Add usual-price clues learned from snapshots before `split_date` only (no leakage)."""
+    train = w[w["window_start"] < split_date]
+    lookup = make_usual_lookup(train)
+    zone_usual = train.groupby("PULocationID")["fare_per_mile"].median()
+    return apply_usual_lookup(w, lookup, zone_usual, train["fare_per_mile"].median())
 
-    A problem counts as major from its first serious label, or once it has actually
-    lasted 60 minutes, so no snapshot uses information from the future.
-    """
+
+def major_incidents(alerts_file=ALERTS_FILE):
+    """One row per major subway problem: when it counted as major, and which lines it hit."""
     a = pd.read_parquet(alerts_file)
     a = a[a["agency"] == "NYCT Subway"].copy()
     labels = a["status_label"].fillna("").str.split("|")
@@ -109,7 +116,6 @@ def major_incidents(alerts_file=ALERTS_FILE):
     incidents["major_until"] = incidents["end"].where(incidents["end"] > incidents["major_from"],
                                                       one_hour_later)
 
-    # Every line mentioned in any alert about this problem, translated to station-list names
     lines = (a.groupby("event_id")["affected"]
              .apply(lambda s: sorted({LINE_ALIASES.get(l.strip(), l.strip())
                                       for text in s.dropna() for l in text.split("|") if l.strip()})))
@@ -125,11 +131,7 @@ def major_subway_counts(alerts_file=ALERTS_FILE):
 
 
 def add_subway_features(w):
-    """Add how many major subway disruptions are active at each snapshot's start (citywide).
-
-    After the alert data ends, the count is unknown: `subway_known` says whether we have
-    data (1) or not (0), and the count is filled with 0.
-    """
+    """Citywide subway clues (tested and dropped from the model in the ablation study; kept for analysis)."""
     counts = major_subway_counts()
     w = w.copy()
     w["subway_known"] = (w["window_start"] < ALERTS_END).astype(int)
@@ -146,14 +148,14 @@ def zone_subway_counts(zone_lines_file=ZONE_LINES_FILE):
     inc["window_start"] = pd.to_datetime(inc["window_start"])
     zone_lines = pd.read_parquet(zone_lines_file)
     hits = (inc.merge(zone_lines, on="line")[["LocationID", "window_start", "event_id"]]
-            .drop_duplicates())   # one problem counts once per zone, even if it hits two lines there
+            .drop_duplicates())
     return (hits.groupby(["LocationID", "window_start"]).size()
             .rename("zone_major_subway_disruptions").reset_index()
             .rename(columns={"LocationID": "PULocationID"}))
 
 
 def add_zone_subway_features(w):
-    """Add per-zone subway clues. Needs `subway_known` (run add_subway_features first)."""
+    """Per-zone subway clues (tested, not used in the model; used for app rules). Needs `subway_known`."""
     counts = zone_subway_counts()
     w = w.merge(counts, on=["PULocationID", "window_start"], how="left")
     w["zone_major_subway_disruptions"] = w["zone_major_subway_disruptions"].fillna(0)
